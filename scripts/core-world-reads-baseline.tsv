@@ -1159,6 +1159,10 @@ src/core/wakeshift-env-key.ts	process_env	2	stays: WAKESHIFT_API_KEY is taken ou
 src/core/workspace-push.ts	fs_import	1	W7: filesystem boundary moves to the local app
 src/core/workspace-push.ts	process_env	2	W6: settings plane out of the core
 src/core/workspace-push.ts	spawn_import	1	W7: process-wide effects move to src/cli
+src/core/write-policy/gate.ts	module_collection	1	W6: per-engine state (fork write-policy: slug-rule cache)
+src/core/write-policy/load.ts	fs_import	1	W7: filesystem boundary moves to the local app (fork write-policy: reads the source's gbrain.yml)
+src/core/write-policy/load.ts	module_collection	1	W6: per-engine state (fork write-policy: parsed-contract cache)
+src/core/write-policy/mutation-gate.ts	module_collection	1	W6: per-engine state (fork write-policy: passing-report WeakMap keyed by ctx)
 src/core/write-through.ts	fs_import	1	W7: filesystem boundary moves to the local app
 src/core/write-through.ts	module_collection	1	W6: per-engine state, or mark as a constant table
 src/core/wsl-paths.ts	fs_import	1	W7: filesystem boundary moves to the local app

@@ -679,7 +679,8 @@ src/core/verbs/entity-names.ts	lookupOne	sql	LEAD	boundedBodyPrefixSql AS compil
 src/core/write-gate-scan.ts	SPECS	field	STREAM	
 src/core/write-gate-scan.ts	SPECS	sql	STREAM	
 src/core/write-gate.ts	assessPageForGate	field	STREAM	
-src/core/write-through.ts	writePageThrough	call:serializePageToMarkdown	SEGW	
+src/core/write-policy/validate.ts	validatePageAgainstPolicy	field	NONE	fork write-policy gate: splitBody on the incoming write payload string (agent-submitted content, always inline), never a stored page row
+src/core/write-through.ts	writePageThrough	call:serializePageToMarkdown	SEGW
 src/eval/brainbench/metrics/trust-reads.ts	canaryHeld	sql	STREAM	
 src/eval/brainbench/metrics/trust-reads.ts	canaryPersisted	sql	STREAM	
 src/eval/chronicle/harness.ts	seedChronicleEvalCorpus	call:putPage	SEGW	
