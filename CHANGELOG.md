@@ -10,6 +10,24 @@ credits are retained; no result has been reassigned to another provider. Origina
 identifiers and attribution are available in the pre-removal Git revision
 `6040075c6cb95be5881cc2e1b76ef7d71f4e5d29` (retained on 2026-09-23).
 
+## [0.60.617.1] - 2026-11-16
+
+**Fork patchset rebased onto upstream v0.60.617.0.** Candidate build: see
+`REBASE-REPORT.md` for what was replayed, retired, and not verified.
+
+### Changed
+
+- **Post-write enrichment is retired.** Link and timeline reconciliation for
+  remote writes now runs through upstream's documented host-side
+  `gbrain sweep --once` cron, and typed frontmatter edges through
+  `gbrain extract all --include-frontmatter`.
+- **`search_by_image` no longer reads host files** for remote callers
+  (upstream's fix, taken with the rebase).
+
+### To take advantage of v0.60.617.1
+
+Run the host sweep cron and add `--include-frontmatter` to the nightly extract.
+
 ## [0.60.617.0] - 2026-11-08
 
 **Older URL sources can get the same reclone settings as new ones remote callers add.** URL sources added before gbrain recorded who added them carry no record, and nothing stored tells a remote caller's add from the local operator's, so their reclones used the clone settings of a local add. The new doctor check `url_source_origin` lists them and asks the user who added each one. `gbrain sources record-origin <id>... --remote|--local` records that answer, as a preview until `--apply`. A URL source the local operator adds from now on records that it was a local add, so doctor never asks about it. With `--remote`, every later reclone of the source clones with git-lfs downloads and hooks off, like a source a remote caller adds today. A checkout that tracks git-lfs files is refused, because changing its settings would make the next reclone fail to match its canonical content. Nothing changes on upgrade.
