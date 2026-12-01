@@ -54,7 +54,7 @@ const edit_page: Operation = {
       }
       return { dry_run: true, action: 'edit_page', slug: p.slug };
     }
-    return submitPageMutation(ctx, { operation: 'edit_page', params: p });
+    return submitPageMutation(ctx, { operation: 'edit_page', params: p, writePolicy: true }); // Fork, JAV-248: language rule on the edited page.
   },
 };
 

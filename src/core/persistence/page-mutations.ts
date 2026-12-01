@@ -23,6 +23,7 @@ import { receiptReservation } from './receipt-bytes.ts';
 import { assertPersistenceAccepting, estimatedRetryAfterMs, waiterOnlyOwner, onPersistenceLane, waitForWrite, writeResponse } from './service.ts';
 import { parseWireWriteWaitMs } from './write-wait.ts';
 import { withRefreshFenceBudget } from './admission-retry.ts';
+import { gateAppendedPageLanguage, gateEditedPageLanguage } from '../write-policy/merged-page-gate.ts';
 import { assertTimelineNotOmitted, isTimelineSection, timelineSectionOf, type TimelineSection } from './timeline-omission.ts';
 import { isStagingBodyRef, stagedUploadText } from './page-upload.ts';
 import { bodyStagingGoneError } from '../engine-sql/page-body.ts';
@@ -544,12 +545,18 @@ export async function preparePageAdmission(ctx: OperationContext,
     assertEditRevision(snapshot.revision, p.expected_revision);
     const within = parseEditWithin(p.within);
     // A segmented page is matched by its preparation, which streams the segments (spec 6.3): never read whole here.
-    if (!isSegmentedPage(snapshot.page)) applyPageEdits(snapshot.page, snapshot.tags, ctx.remote !== false, parsePageEdits(p.edits), within);
+    let merged: string | null = null;
+    if (!isSegmentedPage(snapshot.page)) merged = applyPageEdits(snapshot.page, snapshot.tags, ctx.remote !== false, parsePageEdits(p.edits), within).content;
     else { parsePageEdits(p.edits); await assertSegmentedEditFences(ctx.engine, snapshot.page, within, ctx.remote !== false); }
+    if (input.writePolicy) await gateEditedPageLanguage(ctx, { sourceId, slug, merged, bypass: p.bypass_policy }); // Fork, JAV-248: the language rule on the edited page.
   }
   // Wave B: an append names an existing page; its preconditions are checked when it is prepared, on the page it extends.
   if (input.operation === 'append_page' && (!snapshot || snapshot.page.deleted_at)) {
     throw new OperationError('page_not_found', `Page not found: ${slug}`, 'append_page adds to an existing page; create it with put_page.');
+  }
+  // Fork, JAV-248: the language rule on the page as it would be after the append.
+  if (input.operation === 'append_page' && input.writePolicy && snapshot) {
+    await gateAppendedPageLanguage(ctx, { sourceId, slug, snapshot, params: p, bypass: p.bypass_policy });
   }
   let binding = boundAtStart;
   const sandbox = ctx.viaSubagent === true && !(ctx.allowedSlugPrefixes?.length);
