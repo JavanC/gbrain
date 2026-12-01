@@ -17,6 +17,7 @@ import type { OperationContext } from '../operations.ts';
 import { OperationError } from '../ops/contract.ts';
 import type { PolicyViolation } from './index.ts';
 import { recordFunnelEvent } from '../funnel.ts';
+import { loadWritePolicyForSource } from './load.ts';
 
 export interface PolicyReport {
   contract_version: string;
@@ -157,6 +158,30 @@ export async function applyMutationWritePolicy(
   if (outcome.rejection) throw new WritePolicyRefusal(outcome.rejection);
   if (!staged && outcome.content !== undefined) input.intent.content = outcome.content;
   if (outcome.report) passedReports.set(ctx, outcome.report);
+}
+
+/**
+ * Fork, JAV-256: a staged body over the single-string ceiling is streamed into
+ * segments and never held as one string, so the gate cannot judge it. Rather
+ * than let it bypass the contract, refuse it while the source has a policy
+ * (an unloadable policy counts: fail closed). A source with no policy is
+ * untouched.
+ */
+export async function refuseOversizedUploadUnderPolicy(
+  ctx: OperationContext,
+  input: { sourceId: string | undefined; slug: string; bytes: number; ceiling: number; bypass?: unknown },
+): Promise<void> {
+  if (ctx.remote === false && input.bypass === true) return;
+  const resolution = await loadWritePolicyForSource(ctx.engine, input.sourceId);
+  if (resolution.status === 'inactive') return;
+  throw new WritePolicyRefusal({
+    error: 'policy_upload_too_large',
+    slug: input.slug,
+    written: false,
+    source_id: input.sourceId ?? null,
+    message: `source "${input.sourceId ?? 'default'}" has a write policy, and a ${input.bytes}-byte upload is over the ${input.ceiling}-byte limit the policy can check.`,
+    suggestion: `Nothing was written. Split the page into pages of at most ${input.ceiling} bytes and upload each one.`,
+  });
 }
 
 /** `submitPageMutation`'s response: add `policy` (contract satisfied + warnings) when the gate passed this call. */

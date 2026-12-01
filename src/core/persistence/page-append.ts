@@ -162,7 +162,7 @@ export async function admitPageAppend(ctx: OperationContext, input: AppendPageIn
   const params = { slug: input.slug, ...(input.source_id !== undefined ? { source_id: input.source_id } : {}), request_id: input.request_id,
     ...(input.wait_ms !== undefined ? { wait_ms: input.wait_ms } : {}), ...intent };
   try {
-    return await submitPageMutation(ctx, { operation: 'append_page', params, ...opts });
+    return await submitPageMutation(ctx, { operation: 'append_page', params, ...opts, writePolicy: true }); // Fork, JAV-248: language rule on the appended page.
   } catch (error) {
     if (!(error instanceof OperationError) || (error.canonical ?? error.code) !== 'tail_changed') throw error;
     const sourceId = String(error.receiptFields?.source_id ?? input.source_id ?? ctx.sourceId ?? 'default');
