@@ -686,3 +686,5 @@ src/eval/brainbench/metrics/trust-reads.ts	canaryPersisted	sql	STREAM
 src/eval/chronicle/harness.ts	seedChronicleEvalCorpus	call:putPage	SEGW	
 src/eval/longmemeval/call-plan.ts	planPages	call:prepareMarkdownChunks	INLINE	
 src/eval/longmemeval/call-plan.ts	planPages	field	INLINE	
+src/core/write-policy/merged-page-gate.ts	gateAppendedPageLanguage	field	INLINE	fork write-policy gate (JAV-248): reads the stored inline compiled_truth/timeline only after isSegmentedPage refuses a segmented page, to judge the merged page language
+src/core/write-policy/merged-page-gate.ts	gateAppendedPageLanguage	call:serializePageToMarkdown	INLINE	fork write-policy gate (JAV-248): renders the inline merged page after the segmented-page refusal
