@@ -1,4 +1,4 @@
-import { applyMutationWritePolicy, isGatedOperation, withWritePolicyReport, writePolicyRefusalResponse } from '../write-policy/mutation-gate.ts';
+import { applyMutationWritePolicy, isGatedOperation, refuseOversizedUploadUnderPolicy, withWritePolicyReport, writePolicyRefusalResponse } from '../write-policy/mutation-gate.ts';
 import { randomUUID } from 'node:crypto';
 import { pageQuarantinedNotice } from '../quarantine.ts';
 import { indexRestoredNotice } from './git-door.ts';
@@ -497,14 +497,15 @@ export async function preparePageAdmission(ctx: OperationContext,
     // through the segmented import instead, and `upload-over-ceiling.test.ts`
     // pins `wholeTexts: 0` for an over-ceiling upload. Reading past the ceiling
     // here would materialize up to a 256 MiB page to measure a ratio. So the
-    // gate covers the same bodies every other content-level rule covers —
-    // `timeline_section` above is computed in that same under-ceiling branch.
-    // An over-ceiling upload therefore still bypasses the gate; that gap is
-    // wider than this one (timeline omission has it too) and is tracked on the
-    // ticket rather than closed with a refusal no other content rule raises.
+    // gate checks bodies up to the ceiling; a larger one is refused below (JAV-256)
+    // instead of bypassing the contract.
     //
     // Fail closed within the bound: an unreadable staging refuses with the
     // same error admission raises for it, never by skipping the gate.
+    // JAV-256: past the ceiling the body is never read, so a source with a policy refuses it outright.
+    if (staged && typeof intent.content !== 'string' && isStagingBodyRef(input.params.body_ref) && input.params.body_ref.bytes > PAGE_MAX_BYTES) {
+      await refuseOversizedUploadUnderPolicy(ctx, { sourceId, slug, bytes: input.params.body_ref.bytes, ceiling: PAGE_MAX_BYTES, bypass: p.bypass_policy });
+    }
     let stagedContent: string | undefined;
     if (staged && typeof intent.content !== 'string' && isStagingBodyRef(input.params.body_ref)
       && input.params.body_ref.bytes <= PAGE_MAX_BYTES) {
