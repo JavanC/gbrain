@@ -67,6 +67,7 @@ import type { OperationContext } from '../operations.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { PhaseStatus, CyclePhase } from '../cycle.ts';
 import { guestSourceExclusionSql } from '../guests/derived.ts';
+import { stripTakesFence } from '../takes-fence.ts';
 
 /**
  * Bump when the extractor prompt or the JSON output shape changes. Old
@@ -235,7 +236,7 @@ export interface ProposeTakesOpts extends BasePhaseOpts {
   promptVersion?: string;
   /** Override model id (tests + config). */
   model?: string;
-  /** Skip pages that already have a complete takes fence. Default: true. */
+  /** Skip pages that already have a complete takes fence. Default: false. */
   skipPagesWithFence?: boolean;
   /** Override the phase wall-clock deadline (tests). Default: 30 min. */
   deadlineMs?: number;
@@ -247,6 +248,10 @@ export interface ProposeTakesOpts extends BasePhaseOpts {
    * conversation_facts_backfill `once` semantics; never reads/writes config).
    */
   once?: boolean;
+  /** Include only page slugs matching at least one glob. Empty/unset = all. */
+  includeSlugs?: string[];
+  /** Exclude page slugs matching any glob. Applied after includeSlugs. */
+  excludeSlugs?: string[];
 }
 
 export interface ProposeTakesResult {
@@ -258,6 +263,8 @@ export interface ProposeTakesResult {
   tombstones_written: number;
   /** #7299: extracted claims dropped because an operator rejected the same claim text on the same page. */
   rejected_claims_skipped: number;
+  /** Pages dropped by includeSlugs/excludeSlugs before any work was done. */
+  pages_skipped_scope: number;
   budget_exhausted: boolean;
   /** True when the phase deadline fired before the page loop completed (partial result). */
   deadline_hit?: boolean;
@@ -307,6 +314,60 @@ interface ProposeTakesPageRow {
  * tiebreak for determinism. (Takeover of PR #1979's projection by
  * @shawnduggan.)
  */
+/**
+ * Translate a slug glob into an anchored regex. Slug-shaped, not filesystem-
+ * shaped: `*` and `?` stop at `/`, `**` crosses segments, and `**' + '/` also
+ * matches zero segments so `projects/**' + '/x` matches `projects/x`.
+ */
+function slugGlobToRegex(pattern: string): RegExp {
+  let regex = '^';
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '*') {
+      const next = pattern[i + 1];
+      if (next === '*') {
+        if (pattern[i + 2] === '/') {
+          regex += '(?:.*/)?';
+          i += 2;
+        } else {
+          regex += '.*';
+          i++;
+        }
+      } else {
+        regex += '[^/]*';
+      }
+      continue;
+    }
+    if (ch === '?') { regex += '[^/]'; continue; }
+    if ('\\.[]{}()+-^$|'.includes(ch)) { regex += `\\${ch}`; continue; }
+    regex += ch;
+  }
+  regex += '$';
+  return new RegExp(regex);
+}
+
+function matchesAnySlugGlob(slug: string, patterns?: string[]): boolean {
+  if (!patterns || patterns.length === 0) return false;
+  const normalized = slug.replace(/\\/g, '/');
+  return patterns.some((pattern) => slugGlobToRegex(pattern).test(normalized));
+}
+
+/** include wins as a whitelist; exclude then subtracts from it. */
+export function isSlugIncluded(slug: string, include?: string[], exclude?: string[]): boolean {
+  if (include && include.length > 0 && !matchesAnySlugGlob(slug, include)) return false;
+  if (matchesAnySlugGlob(slug, exclude)) return false;
+  return true;
+}
+
+/**
+ * How many rows to pull when slug globs are active. The filter runs in JS
+ * (the glob grammar does not translate losslessly to SQL across both engines),
+ * so the query has to over-fetch to leave `pageLimit` matches after filtering.
+ * Bounded so a scoped run on a large brain stays a single cheap query — the
+ * projection is slug/source_id/compiled_truth only.
+ */
+const SCOPED_CANDIDATE_WINDOW = 2000;
+
 async function listCandidatePages(
   engine: BrainEngine,
   scope: ScopedReadOpts,
@@ -373,12 +434,24 @@ export async function proposeTakesTypes(engine: BrainEngine): Promise<string[] |
 }
 
 /**
- * Compute the content_hash key for the idempotency cache. SHA-256 of the
- * page body suffices — page slug + prompt_version are separate columns in
- * the composite unique index.
+ * Normalize the body used for the proposal idempotency cache. Accepting
+ * proposals appends/updates the `## Takes` system-of-record section; that
+ * should not make propose_takes re-spend LLM tokens on otherwise unchanged
+ * prose. Keep the full body for the extractor itself so existing fence rows
+ * still flow through as dedup context.
+ */
+export function proposalHashBody(pageBody: string): string {
+  const withoutFence = stripTakesFence(pageBody);
+  if (withoutFence === pageBody) return pageBody;
+  return withoutFence.replace(/(^|\n)## Takes[ \t]*\n+(?=\s*(?:#{1,6}\s|$))/g, '');
+}
+
+/**
+ * Compute the content_hash key for the idempotency cache. Page slug +
+ * prompt_version are separate columns in the composite unique index.
  */
 export function contentHash(pageBody: string): string {
-  return createHash('sha256').update(pageBody).digest('hex');
+  return createHash('sha256').update(proposalHashBody(pageBody)).digest('hex');
 }
 
 export function proposalKey(pageBody: string): string {
@@ -858,9 +931,9 @@ class ProposeTakesPhase extends BaseCyclePhase {
     const resolvedDeadlineMs =
       opts.deadlineMs ?? resolveProposeTakesDeadlineMs(opts.deadlineAtMs, nowMs());
     const phaseStartMs = nowMs();
-    const proposalRunId = `propose-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')}-${randomUUID().slice(0, 8)}`;
 
-    const modelId = opts.model ?? getChatModel();
+    const proposalRunId = proposeTakesRunId(); // Fork: receipt-safe run id (helper at module end)
+    const modelId = await resolveProposeTakesModel(engine, opts.model); // Fork: phase-routed model
 
     // #4494: configurable extractor output caps (dream.triage.max_tokens
     // precedent — floor 256, retry clamped >= base, fail-open to the #3763
@@ -948,7 +1021,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
       cache_misses: 0,
       proposals_inserted: 0,
       tombstones_written: 0,
-      rejected_claims_skipped: 0,
+      rejected_claims_skipped: 0, pages_skipped_scope: 0, // Fork: slug-scope skips
       budget_exhausted: false,
       llm_calls_succeeded: 0,
       llm_calls_failed: 0,
@@ -975,7 +1048,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
     // GBRA-130 A-25: a page that failed before at this content hash and prompt
     // version is retried after the fresh pages, so failing pages at the head of
     // the list cannot halt the run before the rest are tried.
-    const listed = await listCandidatePages(engine, scope, pageLimit, await proposeTakesTypes(engine));
+    const listed = await listCandidatePages(engine, scope, scopedFetchLimit(opts, pageLimit), await proposeTakesTypes(engine)); // Fork: wider window under slug scoping
     const failures = await ProposeTakesFailures.load(engine, listed.map(page => page.source_id ?? scope.sourceId ?? 'default'), promptVersion, { proposalRunId, modelId });
     const pages = failures.order(listed, page => [page.source_id ?? scope.sourceId ?? 'default', proposalKey(page.compiled_truth ?? '')]);
 
@@ -989,6 +1062,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
     const llmHalt = createGlobalLlmHaltTracker();
 
     for (const page of pages) {
+      if (result.cache_hits + result.cache_misses >= pageLimit) break; // Fork: --propose-limit counts processed pages
       // Phase deadline check. Break (not throw) so the phase returns a
       // partial result with deadline_hit:true; work already banked stays.
       const elapsedMs = nowMs() - phaseStartMs;
@@ -1004,6 +1078,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
       result.pages_scanned += 1;
       this.tick(opts);
 
+      if (!isSlugIncluded(page.slug, opts.includeSlugs, opts.excludeSlugs)) { result.pages_skipped_scope += 1; continue; } // Fork: slug scope (no hash/LLM)
       // Skip pages that have NO prose body (e.g. metadata-only entity stubs).
       const body = page.compiled_truth ?? '';
       if (body.trim().length === 0) continue;
@@ -1057,7 +1132,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
           pagePath: page.slug,
           pageBody: publicBody(body),
           existingTakes,
-          modelHint: opts.model,
+          modelHint: modelId, // Fork: the phase-routed model, not only an explicit --model
           // #4494: configurable output caps (see resolution above).
           maxTokens: extractorMaxTokens,
           retryMaxTokens: extractorRetryMaxTokens,
@@ -1305,3 +1380,49 @@ export const __testing = {
   extractExistingTakesForDedup,
   listCandidatePages,
 };
+
+// ---------------------------------------------------------------------------
+// Fork helpers, kept outside ProposeTakesPhase.process so the upstream method
+// carries one-line call sites (function-size ratchet; smaller rebase surface).
+// ---------------------------------------------------------------------------
+
+/**
+ * Phase-local model routing layered ON TOP of upstream's `opts.model ??
+ * getChatModel()`. `models.dream.propose_takes` lets this phase run a stronger
+ * model than the brain's global chat model. The resolver is consulted only
+ * when an override exists: handing `resolveModel` a tier would fall through to
+ * a hardcoded tier default when the key is unset, recording a model the phase
+ * never ran. The probe, the budget check, the extractor and the recorded
+ * model_id all use this one value.
+ *
+ * Upstream's narrow test-mock engines have no getConfig; absent getConfig means
+ * "no override and no aliases", which is exactly upstream's behavior.
+ */
+export async function resolveProposeTakesModel(engine: BrainEngine, cliModel: string | undefined): Promise<string> {
+  const hasConfig = typeof engine.getConfig === 'function';
+  const override = hasConfig ? (await engine.getConfig('models.dream.propose_takes'))?.trim() : undefined;
+  const requested = cliModel?.trim() || override;
+  if (!requested) return getChatModel();
+  if (!hasConfig) return requested;
+  // Returns at the cliFlag or configKey step (one is non-empty), so this only
+  // expands aliases; `fallback` is required by the type but unreachable.
+  return (await import('../model-config.ts')).resolveModel(engine, {
+    cliFlag: cliModel, configKey: 'models.dream.propose_takes', fallback: getChatModel(),
+  });
+}
+
+/**
+ * The unique hex segment leads: extract-receipt slugs truncate run_id to its
+ * first 8 chars (shortRunId, receipt-writer.ts), so upstream's literal
+ * `propose-` prefix collapsed every run's receipt into the same "propose"
+ * folder. "propose" stays in the id for readability in `gbrain takes proposals`.
+ */
+export function proposeTakesRunId(now: Date = new Date()): string {
+  return `${randomUUID().slice(0, 8)}-propose-${now.toISOString().slice(0, 19).replace(/[-:T]/g, '')}`;
+}
+
+/** Under slug scoping, fetch a wider candidate window than pageLimit (scope filters in JS). */
+function scopedFetchLimit(opts: { includeSlugs?: string[]; excludeSlugs?: string[] }, pageLimit: number): number {
+  const scoped = (opts.includeSlugs?.length ?? 0) > 0 || (opts.excludeSlugs?.length ?? 0) > 0;
+  return scoped ? Math.max(pageLimit, SCOPED_CANDIDATE_WINDOW) : pageLimit;
+}

@@ -871,7 +871,8 @@ src/core/verbs/entity-names.ts	lookupOne	sql	LEAD	boundedBodyPrefixSql AS compil
 src/core/write-gate-scan.ts	SPECS	field	STREAM	
 src/core/write-gate-scan.ts	SPECS	sql	STREAM	
 src/core/write-gate.ts	assessPageForGate	field	STREAM	
-src/core/write-through.ts	writePageThrough	call:serializePageToMarkdown	SEGW	
+src/core/write-policy/validate.ts	validatePageAgainstPolicy	field	NONE	fork write-policy gate: splitBody on the incoming write payload string (agent-submitted content, always inline), never a stored page row
+src/core/write-through.ts	writePageThrough	call:serializePageToMarkdown	SEGW
 src/eval/brainbench/metrics/trust-reads.ts	canaryHeld	sql	STREAM	
 src/eval/brainbench/metrics/trust-reads.ts	canaryPersisted	sql	STREAM	
 src/eval/chronicle/harness.ts	seedChronicleEvalCorpus	call:putPage	SEGW	
@@ -883,3 +884,5 @@ src/core/transcripts/saved-page.ts	keepAddedText	field	NONE	the body and timelin
 src/core/transcripts/saved-page.ts	readSavedParts	field	INLINE	segmented pages read block by block (bodyLines); the string branch runs only for inline pages
 src/mcp/scope-db-targets.ts	computeStep4PageSha256	field	INLINE	short-circuits segmented pages via isSegmentedPage(snap.page) before reading inline body fields for pre-budget expected_sha256
 src/mcp/scope-middleware.ts	derivePostResultSha256	field	NONE	not a stored Page row: reads the wire JSON compiled_truth field returned by get_page to verify post-dispatch expected_sha256
+src/core/write-policy/merged-page-gate.ts	gateAppendedPageLanguage	field	INLINE	fork write-policy gate (JAV-248): reads the stored inline compiled_truth/timeline only after isSegmentedPage refuses a segmented page, to judge the merged page language
+src/core/write-policy/merged-page-gate.ts	gateAppendedPageLanguage	call:serializePageToMarkdown	INLINE	fork write-policy gate (JAV-248): renders the inline merged page after the segmented-page refusal

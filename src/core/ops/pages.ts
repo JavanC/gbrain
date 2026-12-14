@@ -1,6 +1,8 @@
 import { funnelPassThrough } from '../funnel.ts';
+import { alsoPrefixes } from './slug-params.ts';
 import { suffixedSlugDryRun } from '../persistence/suffixed-slug.ts';
 import { AGENT_CONTENT_PARAMS, PAGE_MUTATION_PARAMS, CAPTURE_EVENT_PARAMS, CAPTURE_CLI_PROVENANCE_PARAMS, REASON_PARAM, REFUSE_LOWERING_PARAM, WRITE_WAIT_PARAM } from '../persistence/params.ts';
+import { funnelSaveUnlessRefused, previewWritePolicy } from '../write-policy/mutation-gate.ts'; // Fork: source write-policy gate
 import { assertPurgeParams } from '../persistence/purge-params.ts';
 /**
  * Page CRUD operation cluster — pure move from operations.ts (v0.46.x
@@ -367,6 +369,7 @@ const put_page: Operation = {
     source_kind: { type: 'string', description: 'Server-set remotely.', required: false, fullSurfaceOnly: true },
     source_uri: { type: 'string', description: 'Server-set remotely.', required: false, fullSurfaceOnly: true },
     ingested_via: { type: 'string', description: 'Server-set remotely.', required: false, fullSurfaceOnly: true },
+    bypass_policy: { type: 'boolean', required: false, description: 'Skip the source write-policy gate. LOCAL CLI ONLY — ignored for remote callers.' },
   },
   mutating: true,
   scope: 'write',
@@ -381,11 +384,17 @@ const put_page: Operation = {
         enforceSubagentSlugFence(ctx, p.slug, 'put_page');
         await suffixedSlugDryRun(ctx, sourceId, p.slug);
       }
-      return { dry_run: true, action: 'put_page', slug: p.slug };
+      // Fork: a preview surfaces the same write-policy rejection a real write
+      // would. The gate itself lives in submitPageMutation (the single funnel
+      // every real mutation passes through); this call keeps --dry-run honest.
+      const preview = await previewWritePolicy(ctx, p);
+      if (preview.rejection) return preview.rejection;
+      return { dry_run: true, action: 'put_page', slug: p.slug,
+        ...(preview.report ? { policy: preview.report } : {}) };
     }
     (await import('../persistence/page-visibility.ts')).assertSubmittedReaders(ctx.remote, p.slug, p.content);
     const { copyWriteAdvisoryMarkers } = await import('../persistence/page-advisories.ts');
-    return submitPageMutation(ctx, { operation: 'put_page', params: p, unsourcedForkGuard: true, includeDanglingLinks: true }).then(async result => (await noteSuppressedSourceFlip(ctx, sourceId, p), result)).then(funnelPassThrough('save')).catch(error => rethrowNamingRevisionSource(ctx, sourceId, p, error)).then(async result => copyWriteAdvisoryMarkers(ctx, result, await withImplicitPlacement(ctx, sourceId, p, await withIgnoredPrivacyLabelNotice(ctx, sourceId, p, result))));
+    return submitPageMutation(ctx, { operation: 'put_page', params: p, unsourcedForkGuard: true, includeDanglingLinks: true, writePolicy: true }).then(async result => (await noteSuppressedSourceFlip(ctx, sourceId, p), result)).then(funnelSaveUnlessRefused).catch(error => rethrowNamingRevisionSource(ctx, sourceId, p, error)).then(async result => copyWriteAdvisoryMarkers(ctx, result, await withImplicitPlacement(ctx, sourceId, p, await withIgnoredPrivacyLabelNotice(ctx, sourceId, p, result))));
   },
   cliHints: { name: 'put', positional: ['slug'], stdin: 'content' },
 };
@@ -564,7 +573,7 @@ const capture: Operation = {
       return { dry_run: true, action: 'capture', slug: p.slug };
     }
     (await import('../persistence/page-visibility.ts')).assertSubmittedReaders(ctx.remote, p.slug, p.content);
-    return submitPageMutation(ctx, { operation: 'capture', params: p, unsourcedForkGuard: true, includeDanglingLinks: true });
+    return submitPageMutation(ctx, { operation: 'capture', params: p, unsourcedForkGuard: true, includeDanglingLinks: true, writePolicy: true });
   },
 };
 

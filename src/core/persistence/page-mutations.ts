@@ -1,4 +1,5 @@
 import { normalizeSlug } from '../utils.ts';
+import { applyMutationWritePolicy, isGatedOperation, refuseOversizedUploadUnderPolicy, withWritePolicyReport, writePolicyRefusalResponse } from '../write-policy/mutation-gate.ts';
 import { randomUUID } from 'node:crypto';
 import { pageQuarantinedNotice } from '../quarantine.ts';
 import { indexRestoredNotice } from './git-door.ts';
@@ -25,8 +26,11 @@ import { receiptReservation } from './receipt-bytes.ts';
 import { assertPersistenceAccepting, estimatedRetryAfterMs, waiterOnlyOwner, onPersistenceLane, waitForWrite, writeResponse } from './service.ts';
 import { parseWireWriteWaitMs } from './write-wait.ts';
 import { withRefreshFenceBudget } from './admission-retry.ts';
+import { gateAppendedPageLanguage, gateEditedPageLanguage } from '../write-policy/merged-page-gate.ts';
 import { assertTimelineNotOmitted, isTimelineSection, timelineSectionOf, type TimelineSection } from './timeline-omission.ts';
 import { assertLargePageSnapshotAdmission } from './large-page-guard.ts';
+import { isStagingBodyRef, stagedUploadText } from './page-upload.ts';
+import { bodyStagingGoneError } from '../engine-sql/page-body.ts';
 import { contentOriginTier } from '../trust/tier.ts';
 import { PAGE_MAX_BYTES } from '../page-size-policy.ts';
 import { contentSizeHold, frontmatterBodyOffset, parseMarkdownHead } from '../markdown.ts';
@@ -278,9 +282,13 @@ export type PageMutationInput = {
   /** #13341: set by document import only; any other write that names the importer as its author loses that name. */
   documentImport?: true;
   includeDanglingLinks?: true;
+  /** Fork: judge the write against the source's write policy. */
+  writePolicy?: true;
 };
 
 export interface AdmittedPageMutation {
+  /** Fork: the ctx preparePageAdmission ran under; the write-policy report is keyed by it. */
+  preparedCtx: OperationContext;
   row: WriteRequest;
   prior: boolean;
   replayedAtAdmit: boolean;
@@ -309,14 +317,19 @@ export async function admitPageMutation(ctx: OperationContext, input: PageMutati
   // Phase 4.2: pre-admission reads that admission rechecks come from this process's cache; a refusal the
   // cache could explain drops it and prepares the write once more, uncached, so it ends as it would without it.
   const cached = await preadmitReads(ctx.engine);
-  let prepared = await preparePageAdmission(cached ? { ...ctx, engine: cached } : ctx, { ...input, params });
+  // Fork: the write-policy report is keyed by the ctx object preparePageAdmission ran under; keep that object.
+  let preparedCtx: OperationContext = cached ? { ...ctx, engine: cached } : ctx;
+  let prepared = await preparePageAdmission(preparedCtx, { ...input, params });
   // A replay returns its stored receipt without the locked admission recheck, so it is authorized again uncached:
   // a writer revoked since the cache was filled is refused, as without the cache.
   const isInternalPut = input.operation === 'put_page'
     && (input.managedFileImport === true || Object.hasOwn(params, 'fence_repair') || typeof params.kind === 'string');
-  if (prepared.prior && cached) prepared = await preparePageAdmission(ctx, { ...input, params });
+  if (prepared.prior && cached) {
+    preparedCtx = ctx;
+    prepared = await preparePageAdmission(ctx, { ...input, params });
+  }
   if (prepared.prior) {
-    return { row: prepared.prior, prior: true, replayedAtAdmit: true, isInternalPut, arrived, arrivedEpochMs, wireWaitMs };
+    return { preparedCtx, row: prepared.prior, prior: true, replayedAtAdmit: true, isInternalPut, arrived, arrivedEpochMs, wireWaitMs };
   }
   const brainId = cached ? cachedPreadmitBrain(ctx.engine) : undefined;
   // Phase 4.4: the admission transaction runs on the warm single-write lane when it is free.
@@ -348,14 +361,15 @@ export async function admitPageMutation(ctx: OperationContext, input: PageMutati
   catch (error) {
     if (!cached || !preadmitRecheckFailed(error)) throw error;
     dropPreadmitCache(ctx.engine);
+    preparedCtx = ctx;
     prepared = await preparePageAdmission(ctx, { ...input, params: { ...params, request_id: prepared.admission.requestId } });
     if (prepared.prior) {
-      return { row: prepared.prior, prior: true, replayedAtAdmit: true, isInternalPut, arrived, arrivedEpochMs, wireWaitMs };
+      return { preparedCtx, row: prepared.prior, prior: true, replayedAtAdmit: true, isInternalPut, arrived, arrivedEpochMs, wireWaitMs };
     }
     row = await admit(prepared.admission);
   }
   return {
-    row, prior: false, replayedAtAdmit, isInternalPut, arrived, arrivedEpochMs, wireWaitMs,
+    preparedCtx, row, prior: false, replayedAtAdmit, isInternalPut, arrived, arrivedEpochMs, wireWaitMs,
     typeWarning: prepared.typeWarning, slugAdvisory: prepared.slugAdvisory, secretsRedacted: prepared.secretsRedacted,
   };
 }
@@ -387,11 +401,14 @@ export async function awaitPageMutation(
   }
   const merged = { ...response, ...(admitted.typeWarning ? { type_warning: admitted.typeWarning } : {}), ...(admitted.slugAdvisory ? { slug_advisory: admitted.slugAdvisory } : {}),
     ...(admitted.secretsRedacted ? { secrets_redacted: admitted.secretsRedacted } : {}) };
-  return input.includeDanglingLinks ? copyWriteAdvisoryMarkers(ctx, response, merged) : merged;
+  const reported = withWritePolicyReport(admitted.preparedCtx, input.operation, merged); // Fork: policy report
+  return input.includeDanglingLinks ? copyWriteAdvisoryMarkers(ctx, response, reported) : reported;
 }
 
 export async function submitPageMutation(ctx: OperationContext, input: PageMutationInput): Promise<Record<string, unknown>> {
-  const admitted = await admitPageMutation(ctx, input);
+  let admitted: AdmittedPageMutation;
+  try { admitted = await admitPageMutation(ctx, input); }
+  catch (error) { return writePolicyRefusalResponse(error); } // Fork: a policy refusal is a response.
   return awaitPageMutation(ctx, input, admitted);
 }
 
@@ -585,7 +602,9 @@ export async function preparePageAdmission(ctx: OperationContext,
     /** pages-02: put_page's handler (and put_pages, and commit_page_upload for a new page, when the caller named no source) asks for the unsourced-put fork refusal, applied to a fresh request after the write authority. */
     unsourcedForkGuard?: true;
     /** GST-4024: the page text is rebuilt by the server from the stored page; the operation screened the caller's own text (secrets.on_write). */
-    serverComposed?: true; documentImport?: true }
+    serverComposed?: true; documentImport?: true;
+    /** Fork: judge the write against the source's write policy. */
+    writePolicy?: true }
 ): Promise<{ prior: WriteRequest; admission?: undefined; typeWarning?: undefined; slugAdvisory?: undefined; secretsRedacted?: undefined; precheck?: undefined }
   | { prior?: undefined; admission: WriteAdmission; typeWarning: PageTypeWarning | null; slugAdvisory: string | null; secretsRedacted: SecretsRedacted | null; precheck?: { snapshot: PageSnapshot | null; binding: WorktreeBinding | null } }> {
   // Refuse bodies over the page ceiling before the journal reserves intent bytes so they never read as retryable queue_capacity.
@@ -729,6 +748,40 @@ export async function preparePageAdmission(ctx: OperationContext,
   await validateMutationSlug(ctx, input.operation, slug, sourceId);
   enforceClientSlugFence(ctx, slug, input.operation);
   enforceSubagentSlugFence(ctx, slug, input.operation);
+
+  // Fork: source write-policy gate (write-policy/mutation-gate.ts). Agent
+  // payloads only (op entry points pass writePolicy); a refusal throws before
+  // anything is admitted — no journal row, write-through, auto-link or jobs.
+  if (input.writePolicy && isGatedOperation(input.operation)) {
+    // Fork, JAV-248: a staged body is not in `intent.content` (a body_ref and
+    // content cannot coexist, see above), so read the staged text and have the
+    // gate CHECK it without writing the normalized bytes back.
+    //
+    // Bounded at PAGE_MAX_BYTES on purpose: that is exactly where
+    // `prepareStagedUpload` stops holding a body as one string and streams it
+    // through the segmented import instead, and `upload-over-ceiling.test.ts`
+    // pins `wholeTexts: 0` for an over-ceiling upload. Reading past the ceiling
+    // here would materialize up to a 256 MiB page to measure a ratio. So the
+    // gate checks bodies up to the ceiling; a larger one is refused below (JAV-256)
+    // instead of bypassing the contract.
+    //
+    // Fail closed within the bound: an unreadable staging refuses with the
+    // same error admission raises for it, never by skipping the gate.
+    // JAV-256: past the ceiling the body is never read, so a source with a policy refuses it outright.
+    if (staged && typeof intent.content !== 'string' && isStagingBodyRef(input.params.body_ref) && input.params.body_ref.bytes > PAGE_MAX_BYTES) {
+      await refuseOversizedUploadUnderPolicy(ctx, { sourceId, slug, bytes: input.params.body_ref.bytes, ceiling: PAGE_MAX_BYTES, bypass: p.bypass_policy });
+    }
+    let stagedContent: string | undefined;
+    if (staged && typeof intent.content !== 'string' && isStagingBodyRef(input.params.body_ref)
+      && input.params.body_ref.bytes <= PAGE_MAX_BYTES) {
+      const ref = input.params.body_ref;
+      const text = await stagedUploadText(ctx.engine, ref);
+      if (text === null) throw bodyStagingGoneError(slug, ref.staging_id, null);
+      stagedContent = text;
+    }
+    await applyMutationWritePolicy(ctx, { sourceId, slug, intent, bypass: p.bypass_policy,
+      ...(stagedContent !== undefined ? { stagedContent } : {}) });
+  }
   // Preserve same-source diagnostics for new timeline writes without making
   // terminal replay depend on a page that may have since been purged.
   if (input.operation === 'add_timeline_entry') await requireWritablePage({ ...ctx, sourceId }, slug, input.operation, 'page');
@@ -807,16 +860,22 @@ export async function preparePageAdmission(ctx: OperationContext,
     assertEditRevision(snapshot.revision, p.expected_revision);
     const target = parseEditTarget(p);
     // A segmented page is matched by its preparation, which streams the segments (spec 6.3): never read whole here.
+    let merged: string | null = null;
     if (!isSegmentedPage(snapshot.page)) {
-      if (target.kind === 'edits') applyPageEdits(snapshot.page, snapshot.tags, ctx.remote !== false, target.edits, target.within);
-      else applyPageSectionEdit(snapshot.page, snapshot.tags, ctx.remote !== false, target.section);
+      merged = (target.kind === 'edits' ? applyPageEdits(snapshot.page, snapshot.tags, ctx.remote !== false, target.edits, target.within)
+        : applyPageSectionEdit(snapshot.page, snapshot.tags, ctx.remote !== false, target.section)).content;
     } else {
       await assertSegmentedEditFences(ctx.engine, snapshot.page, target.kind === 'edits' ? target.within : undefined, ctx.remote !== false);
     }
+    if (input.writePolicy) await gateEditedPageLanguage(ctx, { sourceId, slug, merged, bypass: p.bypass_policy }); // Fork, JAV-248: the language rule on the edited page.
   }
   // Wave B: an append names an existing page; its preconditions are checked when it is prepared, on the page it extends.
   if (input.operation === 'append_page' && (!snapshot || snapshot.page.deleted_at)) {
     throw new OperationError('page_not_found', `Page not found: ${slug}`, 'append_page adds to an existing page; create it with put_page.');
+  }
+  // Fork, JAV-248: the language rule on the page as it would be after the append.
+  if (input.operation === 'append_page' && input.writePolicy && snapshot) {
+    await gateAppendedPageLanguage(ctx, { sourceId, slug, snapshot, params: p, bypass: p.bypass_policy });
   }
   let binding = boundAtStart;
   const sandbox = ctx.viaSubagent === true && !(ctx.allowedSlugPrefixes?.length);
