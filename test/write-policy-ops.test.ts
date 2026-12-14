@@ -61,6 +61,7 @@ function guardedEngine(existing: Partial<Page> | null = null): BrainEngine {
   const allowed: Record<string, unknown> = {
     getPage: async () => (existing ? ({ frontmatter: {}, ...existing } as Page) : null),
     executeRaw: async () => [],
+    readPageTrustRows: async () => [], // read-only trust lookup in the guest-note stamp; the assertion is about writes
   };
   return new Proxy({} as BrainEngine, {
     get(_t, prop: string) {

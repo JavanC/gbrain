@@ -77,8 +77,9 @@ function buildMockEngine(opts: {
       // SELECT idempotency check
       if (sql.includes('SELECT id FROM take_proposals')) {
         const [sourceId, slug, ch, pv] = params ?? [];
-        const key = `${sourceId}|${slug}|${ch}|${pv}`;
-        if (existing.has(key)) return [{ id: 1 } as unknown as T];
+        // Upstream passes the cache keys as an array (proposalKey, then the raw body hash).
+        const keys = (Array.isArray(ch) ? ch : [ch]).map((c) => `${sourceId}|${slug}|${c}|${pv}`);
+        if (keys.some((key) => existing.has(key))) return [{ id: 1 } as unknown as T];
         return [];
       }
       // INSERT into take_proposals — persist the idempotency key so a
