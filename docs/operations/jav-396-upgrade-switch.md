@@ -1,6 +1,6 @@
 # Production switch: fork v0.60.617 to v0.60.847.1 (fork, JAV-396)
 
-TL;DR: switching the branch in `~/gbrain` is the promote; the next gbrain command migrates the schema. Production is
+TL;DR: switching the branch in `~/gbrain` and running `gbrain init --migrate-only` is the promote. Production is
 at schema 297 (the fork's purge-grant). Two migrations run: v351 (purge-grant again, idempotent) and v352 (upstream's
 v297 chronicle_judge_window columns, which the 297 record had hidden). Run this with Javan present.
 
@@ -25,8 +25,15 @@ v297 chronicle_judge_window columns, which the 297 record had hidden). Run this 
 
 1. In `~/gbrain`: `git switch javan/jav-396-rebase-v0.60.847`.
 2. Rebuild the binary: `bun build --compile --no-compile-autoload-bunfig --outfile bin/gbrain src/cli.ts`.
-3. Run any gbrain command, for example `gbrain --version`. It migrates 297 to 352.
+3. Run `gbrain init --migrate-only`. It migrates 297 to 352. `gbrain --version` and `gbrain doctor` do NOT migrate on this
+   version (rehearsal: doctor kept reporting 297, latest 352). Do not use `apply-migrations --yes` here: it installs autopilot.
 4. Restart the production `gbrain serve` only after step 5 passes. Do not edit launchd.
+
+## Rehearsal evidence (PGLite, temp home, no prod)
+
+- Old fork binary 81ee5294ab created a brain at 297 (latest 297), the same state as production.
+- New branch: `doctor` shows 297 vs latest 352; `--version` does not migrate; `init --migrate-only` reaches 352; a second run is a no-op.
+- The four `judge_*` columns exist afterwards. Not covered: Postgres (v351 grant needs a two-owner Postgres; see the e2e test).
 
 ## Verify
 
