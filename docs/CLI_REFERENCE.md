@@ -5,7 +5,7 @@
 <!-- Regenerate: bun run build:cli-reference (or bun run regen:all) -->
 <!-- Freshness-guarded by bun run check:cli-reference (scripts/ci-doc-checks.sh and bun run verify). -->
 
-Contracted CLI surface generated from [`docs/contracts/public-surface.json`](contracts/public-surface.json): **279 commands**, **801 flags**, **4 `--json` fields**, **580 config keys**, and **1004 registered error exit codes** (see [stability policy](STABILITY.md#what-stays-the-same-on-stable)).
+Contracted CLI surface generated from [`docs/contracts/public-surface.json`](contracts/public-surface.json): **281 commands**, **805 flags**, **4 `--json` fields**, **581 config keys**, and **1004 registered error exit codes** (see [stability policy](STABILITY.md#what-stays-the-same-on-stable)).
 
 Run `gbrain <command> --help` for full usage, subcommands, and examples. For MCP tools, see [MCP tool reference](mcp/TOOL_REFERENCE.md) (starter surface) and [MCP tool catalog](TOOL_CATALOG.md) (full MCP catalog).
 
@@ -254,7 +254,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain providers` | — | Run `gbrain providers --help`. |
 | `gbrain prune-skill-revisions` | `--source-id` | Prune one bounded batch of expired shared-skill history. |
 | `gbrain publish` | — | Shareable HTML (strips private data, optional AES-256) |
-| `gbrain put` | `--allow-empty`, `--allow-shrink`, `--content`, `--content-origin`, `--drop-timeline`, `--expected-revision`, `--force`, `--ingested-via`, `--reason`, `--refuse-lowering`, `--request-id`, `--slug`, `--source-id`, `--source-kind`, `--source-uri`, `--wait-ms` | Complete content REPLACES the whole page: read get_page include_content:true; its revision is expected_revision. |
+| `gbrain put` | `--allow-empty`, `--allow-shrink`, `--bypass-policy`, `--content`, `--content-origin`, `--drop-timeline`, `--expected-revision`, `--force`, `--ingested-via`, `--reason`, `--refuse-lowering`, `--request-id`, `--slug`, `--source-id`, `--source-kind`, `--source-uri`, `--wait-ms` | Complete content REPLACES the whole page: read get_page include_content:true; its revision is expected_revision. |
 | `gbrain put-pages` | `--pages`, `--refuse-lowering`, `--request-id`, `--source-id`, `--wait-ms` | Write up to 50 complete Markdown pages (8 MB total) in one call; use instead of put_page for more than 3 pages. |
 | `gbrain put-skill` | `--description`, `--expected-revision`, `--files`, `--name`, `--pack-id`, `--private`, `--request-id`, `--requirements`, `--source-id`, `--source-incarnation`, `--triggers` | Publish a complete file-canonical skill revision with CAS and a durable receipt. |
 
@@ -395,6 +395,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 
 | Command | Flags | Summary |
 | --- | --- | --- |
+| `gbrain validate-page` | `--content`, `--slug` | Preflight a put_page payload against the source write contract WITHOUT writing anything. |
 | `gbrain value` | — | What your brain holds and has done for you, as counts |
 | `gbrain volunteer-context` | `--days`, `--max-pages`, `--min-confidence`, `--min-trust`, `--prior-context`, `--session-id`, `--source-ids`, `--stats`, `--turn`, `--window` | Push-based context: volunteer brain pages relevant to a rolling conversation window WITHOUT being asked. |
 
@@ -411,6 +412,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain whoknows` | — | Run `gbrain whoknows --help`. |
 | `gbrain works` | — | Manage first-party published works catalog (alias: published-works) |
 | `gbrain write-conflicts` | `--cursor`, `--limit`, `--source-id` | Pages whose writes keep ending in a source_changed conflict, grouped by slug. |
+| `gbrain write-contract` | `--source-id` | Return the page-write contract for a source: which frontmatter fields you must supply, which ones the server fills or preserves, which page types each directory accepts, the connection-id rules, and a copy-pasteable template. |
 | `gbrain write-request` | `--applied`, `--request-id` | Your write's receipt by request_id (after write_pending or a lost reply). |
 | `gbrain write-requests` | `--before`, `--limit`, `--source-id` | Your write receipts in one source, newest first (for a lost request_id). |
 
@@ -425,7 +427,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 
 ## Config key namespaces
 
-All 580 contracted configuration keys grouped by namespace (read/write via `gbrain config get <key>` and `gbrain config set <key> <value>`; full list in [`docs/contracts/public-surface.json`](contracts/public-surface.json)).
+All 581 contracted configuration keys grouped by namespace (read/write via `gbrain config get <key>` and `gbrain config set <key> <value>`; full list in [`docs/contracts/public-surface.json`](contracts/public-surface.json)).
 
 | Namespace | Keys |
 | --- | ---: |
@@ -477,7 +479,7 @@ All 580 contracted configuration keys grouped by namespace (read/write via `gbra
 | `memory.*` | 10 |
 | `mentions.*` | 9 |
 | `migrate.*` | 1 |
-| `models.*` | 25 |
+| `models.*` | 26 |
 | `oauth.*` | 2 |
 | `orphans.*` | 2 |
 | `pages.*` | 3 |

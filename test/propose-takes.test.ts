@@ -21,6 +21,7 @@ import {
   parseExtractorOutput,
   EXTRACT_TAKES_PROMPT,
   contentHash,
+  proposalHashBody,
   hasCompleteFence,
   extractExistingTakesForDedup,
   extractorOutcome,
@@ -49,6 +50,7 @@ interface CapturedSql {
 function buildMockEngine(opts: {
   pages: Page[];
   existingProposals?: Set<string>; // composite-key strings already in take_proposals
+  config?: Record<string, string>;
 }): { engine: BrainEngine; captured: CapturedSql[] } {
   const captured: CapturedSql[] = [];
   const existing = opts.existingProposals ?? new Set<string>();
@@ -57,6 +59,9 @@ function buildMockEngine(opts: {
     kind: 'pglite',
     async listPages() {
       return opts.pages;
+    },
+    async getConfig(key: string) {
+      return opts.config?.[key] ?? null;
     },
     async executeRaw<T>(sql: string, params?: unknown[]): Promise<T[]> {
       captured.push({ sql, params: params ?? [] });
@@ -337,6 +342,22 @@ describe('contentHash', () => {
   test('different input produces different hash', () => {
     expect(contentHash('a')).not.toBe(contentHash('b'));
   });
+
+  test('removes the empty Takes section from proposal hash body', () => {
+    const base = `# Page\n\nStable prose about a decision.\n`;
+    const withTakes = `${base}\n## Takes\n\n<!--- gbrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n|---|-------|------|-----|--------|-------|--------|\n| 1 | Existing claim | take | brain | 0.5 | 2026-06 | gbrain:take_proposals#1 |\n<!--- gbrain:takes:end -->\n`;
+
+    expect(proposalHashBody(withTakes)).toBe(base);
+  });
+
+  test('ignores takes fence changes so accepting proposals does not invalidate cache', () => {
+    const base = `# Page\n\nStable prose about a decision.\n`;
+    const withOneTake = `${base}\n## Takes\n\n<!--- gbrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n|---|-------|------|-----|--------|-------|--------|\n| 1 | Existing claim | take | brain | 0.5 | 2026-06 | gbrain:take_proposals#1 |\n<!--- gbrain:takes:end -->\n`;
+    const withTwoTakes = `${base}\n## Takes\n\n<!--- gbrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n|---|-------|------|-----|--------|-------|--------|\n| 1 | Existing claim | take | brain | 0.5 | 2026-06 | gbrain:take_proposals#1 |\n| 2 | Newly accepted claim | take | brain | 0.6 | 2026-06 | gbrain:take_proposals#2 |\n<!--- gbrain:takes:end -->\n`;
+
+    expect(contentHash(withOneTake)).toBe(contentHash(withTwoTakes));
+    expect(contentHash(withOneTake)).toBe(contentHash(base));
+  });
 });
 
 // ─── hasCompleteFence ───────────────────────────────────────────────
@@ -442,6 +463,48 @@ describe('runPhaseProposeTakes — phase integration', () => {
     expect(inserts).toHaveLength(2);
     for (const insert of inserts) expect(insert.sql).toContain('md5(claim_text)');
     expect(inserts.map(i => i.params[5])).toEqual(['Claim one', 'Claim two']);
+  });
+
+  test('uses models.dream.propose_takes config for extractor and model_id', async () => {
+    const pages = [buildPage({ slug: 'projects/model-route', body: 'Use phase-local model routing for proposal extraction.' })];
+    const { engine, captured } = buildMockEngine({
+      pages,
+      config: { 'models.dream.propose_takes': 'openai:gpt-5.5' },
+    });
+    let seenModelHint: string | undefined;
+    const extractor: ProposeTakesExtractor = async ({ modelHint }) => {
+      seenModelHint = modelHint;
+      return [{ claim_text: 'Proposal extraction should use phase-local routing', kind: 'take', holder: 'brain', weight: 0.65 }];
+    };
+
+    await runPhaseProposeTakes(buildCtx(engine), { extractor });
+
+    expect(seenModelHint).toBe('openai:gpt-5.5');
+    const insert = captured.find(c => c.sql.includes('INSERT INTO take_proposals'));
+    expect(insert?.params[11]).toBe('openai:gpt-5.5');
+  });
+
+  test('cache hit survives accepted-takes fence changes', async () => {
+    const base = '# Page\n\nStable prose worth checking.';
+    const processedBody = `${base}\n\n## Takes\n\n<!--- gbrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n|---|-------|------|-----|--------|-------|--------|\n| 1 | Old claim | take | brain | 0.5 | 2026-06 | gbrain:take_proposals#10 |\n<!--- gbrain:takes:end -->\n`;
+    const acceptedLaterBody = `${base}\n\n## Takes\n\n<!--- gbrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n|---|-------|------|-----|--------|-------|--------|\n| 1 | Old claim | take | brain | 0.5 | 2026-06 | gbrain:take_proposals#10 |\n| 2 | Accepted later | take | brain | 0.6 | 2026-06 | gbrain:take_proposals#11 |\n<!--- gbrain:takes:end -->\n`;
+    const pages = [buildPage({ slug: 'wiki/fence-only-change', body: acceptedLaterBody })];
+    const ch = contentHash(processedBody);
+    const existing = new Set([`default|wiki/fence-only-change|${ch}|${PROPOSE_TAKES_PROMPT_VERSION}`]);
+    const { engine, captured } = buildMockEngine({ pages, existingProposals: existing });
+    let extractorCalled = false;
+    const extractor: ProposeTakesExtractor = async () => {
+      extractorCalled = true;
+      return [{ claim_text: 'should not run', kind: 'take', holder: 'brain', weight: 0.5 }];
+    };
+
+    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+
+    expect(extractorCalled).toBe(false);
+    const details = result.details as Record<string, unknown>;
+    expect(details.cache_hits).toBe(1);
+    expect(details.cache_misses).toBe(0);
+    expect(captured.filter(c => c.sql.includes('INSERT INTO take_proposals'))).toHaveLength(0);
   });
 
   test('cache hit: page already in take_proposals is skipped', async () => {
@@ -613,7 +676,10 @@ New prose appended here.`;
     const runIdB = inserts[1]!.params[4];
     expect(runIdA).toBe(runIdB);
     expect(typeof runIdA).toBe('string');
-    expect((runIdA as string).startsWith('propose-')).toBe(true);
+    // The unique hex segment leads (so extract-receipt slug truncation gets
+    // real entropy instead of colliding on a literal "propose-" prefix);
+    // "propose" stays in the id as a readable middle segment.
+    expect((runIdA as string)).toMatch(/^[0-9a-f]{8}-propose-\d{14}$/);
   });
 
   test('records the configured gateway chat model when no phase model override is passed', async () => {
@@ -811,6 +877,80 @@ describe('runPhaseProposeTakes — empty extraction memoization', () => {
 
     expect((result.details as Record<string, unknown>).tombstones_written).toBe(0);
     expect(captured.filter(c => c.sql.includes('INSERT INTO take_proposals'))).toHaveLength(0);
+  });
+
+  test('includeSlugs restricts proposal extraction to matching slugs', async () => {
+    const pages = [
+      buildPage({ slug: 'projects/valuable-page', body: 'project prose' }),
+      buildPage({ slug: 'writing/navigation-map', body: 'map prose' }),
+    ];
+    const { engine } = buildMockEngine({ pages });
+    const seen: string[] = [];
+    const extractor: ProposeTakesExtractor = async ({ pagePath }) => {
+      seen.push(pagePath);
+      return [{ claim_text: `${pagePath} claim`, kind: 'take', holder: 'brain', weight: 0.5 }];
+    };
+    const result = await runPhaseProposeTakes(buildCtx(engine), {
+      extractor,
+      includeSlugs: ['projects/**'],
+    });
+
+    expect(seen).toEqual(['projects/valuable-page']);
+    const details = result.details as Record<string, unknown>;
+    expect(details.pages_skipped_scope).toBe(1);
+    expect(details.proposals_inserted).toBe(1);
+  });
+
+  test('excludeSlugs prevents generated or receipt pages from being scanned', async () => {
+    const pages = [
+      buildPage({ slug: 'projects/valuable-page', body: 'project prose' }),
+      buildPage({ slug: 'extracts/2026-06-06/takes-proposed', body: 'receipt prose' }),
+    ];
+    const { engine } = buildMockEngine({ pages });
+    const seen: string[] = [];
+    const extractor: ProposeTakesExtractor = async ({ pagePath }) => {
+      seen.push(pagePath);
+      return [{ claim_text: `${pagePath} claim`, kind: 'take', holder: 'brain', weight: 0.5 }];
+    };
+    const result = await runPhaseProposeTakes(buildCtx(engine), {
+      extractor,
+      excludeSlugs: ['extracts/**'],
+    });
+
+    expect(seen).toEqual(['projects/valuable-page']);
+    const details = result.details as Record<string, unknown>;
+    expect(details.pages_skipped_scope).toBe(1);
+    expect(details.proposals_inserted).toBe(1);
+  });
+
+  test('pageLimit applies after include/exclude scope filtering', async () => {
+    const pages = [
+      buildPage({ slug: 'writing/navigation-map', body: 'map prose' }),
+      buildPage({ slug: 'projects/first', body: 'first project prose' }),
+      buildPage({ slug: 'extracts/2026-06-06/takes-proposed', body: 'receipt prose' }),
+      buildPage({ slug: 'projects/second', body: 'second project prose' }),
+      buildPage({ slug: 'projects/third', body: 'third project prose' }),
+    ];
+    const { engine } = buildMockEngine({ pages });
+    const seen: string[] = [];
+    const extractor: ProposeTakesExtractor = async ({ pagePath }) => {
+      seen.push(pagePath);
+      return [{ claim_text: `${pagePath} claim`, kind: 'take', holder: 'brain', weight: 0.5 }];
+    };
+
+    const result = await runPhaseProposeTakes(buildCtx(engine), {
+      extractor,
+      includeSlugs: ['projects/**'],
+      excludeSlugs: ['extracts/**'],
+      pageLimit: 2,
+    });
+
+    expect(seen).toEqual(['projects/first', 'projects/second']);
+    const details = result.details as Record<string, unknown>;
+    expect(details.pages_scanned).toBe(4);
+    expect(details.pages_skipped_scope).toBe(2);
+    expect(details.cache_misses).toBe(2);
+    expect(details.proposals_inserted).toBe(2);
   });
 });
 

@@ -505,6 +505,28 @@ export async function runCapture(engine: BrainEngine | null, args: string[], opt
       }
     }
     const receipt = isWriteReceipt(result.write_request) ? result.write_request : undefined;
+    // Fork: a source-scoped write policy rejects a non-conforming page by
+    // RETURNING an error shape rather than throwing, so the caller can
+    // inspect machine-readable violations. Falling through to printReceipt()
+    // as if it were the success shape reported "written: false" /
+    // "status: unknown" with the actual reason silently dropped.
+    if (typeof result.error === 'string') {
+      const violations = (result.violations ?? []) as Array<{ field?: string; message: string; fix?: string }>;
+      console.error(`gbrain capture: ${result.error} — ${result.message ?? 'the page was not written.'}`);
+      for (const v of violations) {
+        console.error(`  ${v.field ? `[${v.field}] ` : ''}${v.message}${v.fix ? ` — fix: ${v.fix}` : ''}`);
+      }
+      if (typeof result.suggestion === 'string') console.error(result.suggestion);
+      if (parsed.json) console.log(JSON.stringify(result, null, 2));
+      // Upstream wraps runCapture's body in a try/catch that converts a throw
+      // into setCliExitVerdict(1); calling process.exit() here would be
+      // swallowed by it. Use the same verdict channel every other CLI exit
+      // path in this file now uses.
+      const { setCliExitVerdict } = await import('../core/cli-force-exit.ts');
+      setCliExitVerdict(1);
+      return;
+    }
+
     if (receipt && receipt.state !== 'committed') {
       // Accepted is a real receipt, but never a false claim that capture
       // finished. Quiet pipelines must not receive a made-up page slug.
