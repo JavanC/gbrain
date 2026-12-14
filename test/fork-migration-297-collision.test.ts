@@ -1,4 +1,4 @@
-import { describe, test, expect } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { LATEST_VERSION, runMigrations, MIGRATIONS } from '../src/core/migrate.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 
@@ -17,11 +17,16 @@ async function judgeColumns(engine: PGLiteEngine): Promise<string[]> {
 }
 
 describe('fork migration numbering after the v297 collision', () => {
-  test('a brain recorded at the fork\'s 297 gets upstream\'s chronicle_judge_window columns on upgrade', async () => {
-    const engine = new PGLiteEngine();
+  let engine: PGLiteEngine;
+  beforeAll(async () => {
+    engine = new PGLiteEngine();
     await engine.connect({});
-    try {
-      await engine.initSchema();
+    await engine.initSchema();
+  }, 60000);
+  afterAll(async () => { await engine.disconnect(); });
+
+  test('a brain recorded at the fork\'s 297 gets upstream\'s chronicle_judge_window columns on upgrade', async () => {
+    {
       // Put the brain where production is: the fork's 297 recorded, upstream's 297 never run.
       for (const column of JUDGE_COLUMNS) await engine.executeRaw(`ALTER TABLE chronicle_page_state DROP COLUMN IF EXISTS ${column}`);
       expect(await judgeColumns(engine)).toEqual([]);
@@ -29,8 +34,6 @@ describe('fork migration numbering after the v297 collision', () => {
       await runMigrations(engine);
       expect(await judgeColumns(engine)).toEqual([...JUDGE_COLUMNS].sort());
       expect(await engine.getConfig('version')).toBe(String(LATEST_VERSION));
-    } finally {
-      await engine.disconnect();
     }
   }, 60000);
 
@@ -39,16 +42,11 @@ describe('fork migration numbering after the v297 collision', () => {
     expect(forkRows.map(m => m.version).every(v => v > 350)).toBe(true);
     expect(new Set(MIGRATIONS.map(m => m.version)).size).toBe(MIGRATIONS.length);
     expect(forkRows.every(m => m.idempotent === true)).toBe(true);
-    const engine = new PGLiteEngine();
-    await engine.connect({});
-    try {
-      await engine.initSchema();
+    {
       const replay = MIGRATIONS.find(m => m.name === 'fork_replay_chronicle_judge_window')!;
       const statements = replay.sql.split(';').map(x => x.trim()).filter(Boolean);
       for (let run = 0; run < 2; run++) for (const statement of statements) await engine.executeRaw(statement);
       expect(await judgeColumns(engine)).toEqual([...JUDGE_COLUMNS].sort());
-    } finally {
-      await engine.disconnect();
     }
   }, 60000);
 });
