@@ -22,13 +22,15 @@ else changes. It applies on the next gbrain command after the commit is checked 
 
 ## Apply on production (needs Javan's approval)
 
-Production is at schema 296.
+Production already ran this migration under the old number 297 (fork binary 81ee5294ab). After the v0.60.847 rebase
+it is v351, and an upgraded production brain runs it once more. That is safe: the migration is idempotent. See
+`docs/operations/jav-396-upgrade-switch.md` for the full switch.
 
 1. Back up first: `gbrain backup` or a `pg_dump` of the brain.
 2. Check out the commit in `~/gbrain`. The next gbrain command migrates, even `--version`. Or run `gbrain init --migrate-only`.
 3. Verify:
    ```sql
-   SELECT version FROM config WHERE key='version';                       -- 297
+   SELECT version FROM config WHERE key='version';                       -- 352 after the v0.60.847 upgrade
    SELECT policyname, roles, cmd FROM pg_policies WHERE tablename='persistence_brain';
    SELECT has_table_privilege('gbrain','persistence_brain','SELECT');    -- t
    ```
@@ -41,7 +43,7 @@ DROP POLICY IF EXISTS fork_fence_state_read ON public.persistence_brain;
 REVOKE SELECT ON public.persistence_brain FROM gbrain;
 ```
 
-Purge returns to failing with 42501; nothing else depends on the grant. The schema version stays at 297; the
+Purge returns to failing with 42501; nothing else depends on the grant. The schema version stays where it was; the
 migration is not re-applied.
 
 ## Tests
