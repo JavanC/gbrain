@@ -3152,6 +3152,11 @@ per-transcript synthesis subagents. The dials:
   later corrections explicit; an assistant-authored judgment is not the
   user's. Off because matched runs measured no benefit (propose-takes F1
   0.896 → 0.876); a brain that wants them opts in per phase.
+- `dream.propose_takes.exclude_task_state` (fork, default off) — tells the
+  extractor to skip sentences that only report one task's progress or next
+  step. A sentence is skipped only if it is tied to a particular ticket, PR or
+  action order and carries no reason, mechanism, measurement, external system
+  behaviour or reusable rule. Turning it on does not rescan processed pages.
 - `dream.attribution_checks` (default off; `true` or `false`) — the two
   mechanical attribution checks of #5425 that need the same held-out
   measurement before they can change defaults. On, `propose_takes` stores a
