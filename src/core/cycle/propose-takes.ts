@@ -191,6 +191,25 @@ commitments by default.
 `;
 export const PROPOSE_TAKES_ATTRIBUTION_PROMPT_SUFFIX = '+attribution5425';
 
+/**
+ * Fork (JAV-456, opt-in, `dream.propose_takes.exclude_task_state=true`): keep
+ * one task's progress and next steps out of the review queue. Both conditions
+ * are required, so a task-bound sentence that carries knowledge is still
+ * proposed. No prompt-version suffix: a new version would rescan and re-bill
+ * every page already processed.
+ */
+export const EXTRACT_TAKES_TASK_STATE_RULES = `NOT gradeable either: the state of one task. Omit a sentence only when BOTH are true:
+1. It is tied to a particular ticket, pull request, or order of particular
+   actions (merge order, which ticket comes next, rebase, before or after a
+   deploy, someone needs to go and look), and it is useless once that action
+   is done.
+2. It contains none of: a reason or cause; a mechanism; a number or measurement
+   that describes behaviour; the behaviour of an external website, tool,
+   platform or system; a reusable procedure or rule.
+If either is false, judge the sentence as usual.
+
+`;
+
 /** Extractor function signature — injected for tests; production calls gateway. */
 export type ProposeTakesExtractor = (input: {
   pagePath: string;
@@ -214,6 +233,8 @@ export type ProposeTakesExtractor = (input: {
   callBoundMs?: number;
   /** #5425: include EXTRACT_TAKES_ATTRIBUTION_RULES (opt-in). */
   attributionRules?: boolean;
+  /** JAV-456: include EXTRACT_TAKES_TASK_STATE_RULES (opt-in). */
+  excludeTaskState?: boolean;
   /**
    * extraction.date_grounding: resolve relative deadlines ("by Q3", "in 18
    * months") against the page's observation date. Prompt-only; the
@@ -589,18 +610,23 @@ export const EXTRACTOR_FAILURE_HALT_STREAK = 5;
  * then, the production extractor returns whatever the stub LLM produces —
  * empirically often a sparse list or [].
  */
-/** Prompt flags read once per phase run: #5425 attribution rules and extraction.date_grounding. */
-async function takesPromptFlags(engine: BrainEngine): Promise<{ attributionRules: boolean; dateGrounding: boolean }> {
-  const attributionRules = String(await Promise.resolve(engine.getConfig?.('dream.propose_takes.attribution_rules')).catch(() => null) ?? '').trim() === 'true';
-  return { attributionRules, dateGrounding: await isConsumerDateGroundingOn(engine, 'takes') };
+/** Prompt flags read once per phase run: #5425 attribution rules, JAV-456 task-state filter and extraction.date_grounding. */
+async function takesPromptFlags(engine: BrainEngine): Promise<{ attributionRules: boolean; excludeTaskState: boolean; dateGrounding: boolean }> {
+  const flags: boolean[] = [];
+  for (const key of ['dream.propose_takes.attribution_rules', 'dream.propose_takes.exclude_task_state']) {
+    flags.push(String(await Promise.resolve(engine.getConfig?.(key)).catch(() => null) ?? '').trim() === 'true');
+  }
+  const [attributionRules, excludeTaskState] = flags as [boolean, boolean];
+  return { attributionRules, excludeTaskState, dateGrounding: await isConsumerDateGroundingOn(engine, 'takes') };
 }
 
 export async function defaultExtractor(
   input: Parameters<ProposeTakesExtractor>[0],
 ): Promise<ProposedTake[]> {
-  const prompt = (input.attributionRules
-    ? EXTRACT_TAKES_PROMPT.replace('For each gradeable claim,', `${EXTRACT_TAKES_ATTRIBUTION_RULES}For each gradeable claim,`)
-    : EXTRACT_TAKES_PROMPT)
+  const extraRules = (input.attributionRules ? EXTRACT_TAKES_ATTRIBUTION_RULES : '')
+    + (input.excludeTaskState ? EXTRACT_TAKES_TASK_STATE_RULES : '');
+  const prompt = EXTRACT_TAKES_PROMPT
+    .replace('For each gradeable claim,', `${extraRules}For each gradeable claim,`)
     .replace('{EXISTING_TAKES_JSON}', JSON.stringify(input.existingTakes, null, 2))
     .replace('PAGE PROSE:\n', input.dateGrounding
       ? `${observationDateRule()}\n${observationDateLine(input.observationDate ?? resolveObservationDate({ slug: input.pagePath }))}\n\nPAGE PROSE:\n`
@@ -911,7 +937,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
     }
 
     const extractor = opts.extractor ?? defaultExtractor;
-    const [{ attributionRules, dateGrounding }, attributionChecks] = await Promise.all([takesPromptFlags(engine), attributionChecksEnabled(engine)]);
+    const [{ attributionRules, excludeTaskState, dateGrounding }, attributionChecks] = await Promise.all([takesPromptFlags(engine), attributionChecksEnabled(engine)]);
     const promptVersion = opts.promptVersion ?? `${PROPOSE_TAKES_PROMPT_VERSION}${attributionRules ? PROPOSE_TAKES_ATTRIBUTION_PROMPT_SUFFIX : ''}`;
     const pageLimit = opts.pageLimit ?? 100;
     const skipPagesWithFence = opts.skipPagesWithFence ?? false;
@@ -1131,7 +1157,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
           maxTokens: extractorMaxTokens,
           retryMaxTokens: extractorRetryMaxTokens,
           ...phaseBoundedCallTimeout(callTimeout.value, deadlineMs - (nowMs() - phaseStartMs)),
-          attributionRules, dateGrounding,
+          attributionRules, excludeTaskState, dateGrounding,
         });
       } catch (err) {
         // GBRA-130: a run-scoped error (abort, lost connection, failed
