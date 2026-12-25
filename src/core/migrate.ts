@@ -24,6 +24,7 @@ import { ensureOwnerOnlyMarkTriggersAtRun } from './access/owner-only-marks.ts';
 import { resumePageRevisionBackfill } from './page-state/revision-backfill-schema.ts';
 import { repairPagesUpsertArbiter } from './pages-upsert-arbiter.ts';
 import { repairLinkSourceCheck, LINK_SOURCE_GATE_MIGRATION_VERSION } from './link-source-check-repair.ts';
+import { forkLedgerVersion, runForkSchemaSteps } from './fork/schema-steps.ts';
 
 export type { Migration };
 
@@ -380,7 +381,7 @@ export async function runMigrations(engine: BrainEngine): Promise<{ applied: num
 
 async function runMigrationsLocked(engine: BrainEngine): Promise<{ applied: number; current: number }> {
   const currentStr = await engine.getConfig('version');
-  const current = parseInt(currentStr || '1', 10);
+  const current = forkLedgerVersion(parseInt(currentStr || '1', 10));
   noteSchemaVersion(engine, current);
 
   // Sort by version ascending so array insertion order doesn't affect
@@ -449,7 +450,7 @@ async function runMigrationsLocked(engine: BrainEngine): Promise<{ applied: numb
     }
   }
 
-  const backfill = () => resumePageRevisionBackfill(engine).catch(e => console.error(`[migrate] page revision backfill paused (#5216): ${e instanceof Error ? e.message : String(e)}`));
+  const backfill = async () => { await runForkSchemaSteps(engine); await resumePageRevisionBackfill(engine).catch(e => console.error(`[migrate] page revision backfill paused (#5216): ${e instanceof Error ? e.message : String(e)}`)); };
   // #7632: a migration that re-creates a gbrain function from a historical body resets its search_path, a failing
   // migration can stop the run before v277, and a failed earlier attempt leaves one behind; put pg_temp back on every
   // run. At head (nothing pending) it still runs, for a function a failed earlier run left (e2e case 9), but does not

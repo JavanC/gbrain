@@ -8,7 +8,7 @@
  * user. The writer fence on those children (gbrain_require_managed_writer) reads persistence_brain, which the child
  * owner can neither SELECT nor see through row-level security.
  *
- * Fix under test (migration v351): grant the fence's state tables to every role that owns a fenced table, with a
+ * Fix under test (the fork schema step in src/core/fork/schema-steps.ts): grant the fence's state tables to every role that owns a fenced table, with a
  * SELECT policy so row-level security does not hide the singleton row from them.
  *
  * Postgres only: PGLite has no roles. Synthetic content only. Never point DATABASE_URL at a real brain.
@@ -19,7 +19,7 @@ import postgres from '#postgres';
 import type { BrainEngine } from '../../src/core/engine.ts';
 import { submitPageMutation } from '../../src/core/persistence/page-mutations.ts';
 import { purgeDeletedPagesCoordinated } from '../../src/core/persistence/purge-deleted.ts';
-import { v351 } from '../../src/core/schema-migrations/v351-fork-grant-fence-state-to-table-owners.ts';
+import { runForkSchemaSteps } from '../../src/core/fork/schema-steps.ts';
 import { managedBrain } from '../helpers/managed-brain.ts';
 import { requirePostgresTestDatabase } from '../helpers/test-backends.ts';
 
@@ -83,7 +83,7 @@ const purgeRequestStates = async (engine: BrainEngine) => (await engine.executeR
 const stateReaders = async (engine: BrainEngine) => (await engine.executeRaw<{ roles: string[] }>(
   `SELECT roles::text[] AS roles FROM pg_policies WHERE tablename=$1 AND policyname='fork_fence_state_read'`, [FENCE_STATE]));
 /** Applies the migration to a brain that already has the split, the way `init --migrate-only` does on production. */
-const applyMigration = (engine: BrainEngine) => engine.executeRaw(v351.sql);
+const applyMigration = (engine: BrainEngine) => runForkSchemaSteps(engine);
 
 describe('purge-deleted on a brain whose tables have two owners (JAV-259)', () => {
   test('the repro: the cascade runs as the owner of the child table, which cannot read persistence_brain', () => onSplitBrain(async ({ engine }) => {

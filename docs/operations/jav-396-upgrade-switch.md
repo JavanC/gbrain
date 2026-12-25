@@ -24,7 +24,7 @@ v297 chronicle_judge_window columns, which the 297 record had hidden). Run this 
 ## Switch
 
 1. In `~/gbrain`: `git switch javan/jav-396-rebase-v0.60.847`.
-2. Rebuild the binary: `bun build --compile --no-compile-autoload-bunfig --outfile bin/gbrain src/cli.ts`.
+2. Rebuild the binary: `bun build --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv --define GBRAIN_DOTENV_AUTOLOAD_OFF=true --outfile bin/gbrain src/cli.ts`.
 3. Run `gbrain init --migrate-only`. It migrates 297 to 352. `gbrain --version` and `gbrain doctor` do NOT migrate on this
    version (rehearsal: doctor kept reporting 297, latest 352). Do not use `apply-migrations --yes` here: it installs autopilot.
 4. Restart the production `gbrain serve` only after step 5 passes. Do not edit launchd.

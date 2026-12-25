@@ -752,7 +752,8 @@ export async function preparePageAdmission(ctx: OperationContext,
   // Fork: source write-policy gate (write-policy/mutation-gate.ts). Agent
   // payloads only (op entry points pass writePolicy); a refusal throws before
   // anything is admitted — no journal row, write-through, auto-link or jobs.
-  if (input.writePolicy && isGatedOperation(input.operation)) {
+  // Called further down, after the last unquote step rewrites intent.content from the caller's text.
+  const forkWriteGate = async () => { if (input.writePolicy && isGatedOperation(input.operation)) {
     // Fork, JAV-248: a staged body is not in `intent.content` (a body_ref and
     // content cannot coexist, see above), so read the staged text and have the
     // gate CHECK it without writing the normalized bytes back.
@@ -781,7 +782,7 @@ export async function preparePageAdmission(ctx: OperationContext,
     }
     await applyMutationWritePolicy(ctx, { sourceId, slug, intent, bypass: p.bypass_policy,
       ...(stagedContent !== undefined ? { stagedContent } : {}) });
-  }
+  } };
   // Preserve same-source diagnostics for new timeline writes without making
   // terminal replay depend on a page that may have since been purged.
   if (input.operation === 'add_timeline_entry') await requireWritablePage({ ...ctx, sourceId }, slug, input.operation, 'page');
@@ -831,6 +832,7 @@ export async function preparePageAdmission(ctx: OperationContext,
     Object.assign(p, unquoted);
     Object.assign(intent, unquoted);
   }
+  await forkWriteGate();
   // A put/capture by a page's exact decomposed spelling is refused, never written to a composed twin (legacy-slug-put.ts).
   if ((input.operation === 'put_page' || input.operation === 'capture') && input.managedFileImport !== true) await refuseLegacySpelling(ctx, sourceId, p.slug, slug, authority);
   // A batch child or an upload commit carries a source_id whether or not the caller named one (put_page's own source_id is the caller's); a batch asks for the guard only when its caller named none.

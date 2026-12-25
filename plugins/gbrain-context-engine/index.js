@@ -7837,6 +7837,7 @@ var init_config = __esm(() => {
     "models.dream.patterns",
     "models.dream.synthesize_verdict",
     "models.dream.triage",
+    "models.dream.propose_takes",
     "models.drift",
     "models.auto_think",
     "models.standing_questions",
