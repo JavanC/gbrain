@@ -28,29 +28,49 @@ The log therefore says `Schema version 350 → 362` on a brain recorded at 352. 
 
 ## Switch
 
-Run in one shell, from `~/gbrain`.
+Paste each block whole. It runs in `bash` and stops at the first failure; pasted line by line into zsh, the
+comments would be read as arguments. Never run `apply-migrations --yes` here: it installs autopilot.
 
 ```bash
-# 1. Stop services and schedules. Postgres stays up.
-launchctl list | awk '$3 ~ /gbrain|brain-watcher|takes-pwa/ && $3 !~ /cloudflared/ {print $3}' > /tmp/gbrain-labels.txt
-while read -r l; do launchctl bootout "gui/$(id -u)/$l"; done < /tmp/gbrain-labels.txt
-ps -axo pid,command | grep -E 'gbrain.*(serve|jobs|sync|dream)|src/cli\.ts' | grep -v grep   # must print nothing
+bash <<'SWITCH'
+set -euo pipefail
+cd ~/gbrain
+keep=~/.gbrain/backups/pre-upgrade
+mkdir -p "$keep"
 
-# 2. Back up with writers stopped.
-mkdir -p ~/.gbrain/backups/pre-upgrade
-pg_dump -Fc -d gbrain -f ~/.gbrain/backups/pre-upgrade/gbrain-352.dump
-pg_restore -l ~/.gbrain/backups/pre-upgrade/gbrain-352.dump > /dev/null && echo backup-readable
+# The backup below must be of the old schema, so refuse to run twice.
+[ "$(psql -d gbrain -Atc "select value from config where key='version'")" = 352 ] || { echo 'STOP: schema is not 352'; exit 1; }
 
-# 3. Code.
+# 1. Stop services and schedules. Postgres stays up. The label list is written once, so a re-run keeps it.
+[ -s "$keep/labels.txt" ] || launchctl list | awk '$3 ~ /gbrain|brain-watcher|takes-pwa/ && $3 !~ /cloudflared/ {print $3}' > "$keep/labels.txt"
+while read -r l; do launchctl bootout "gui/$(id -u)/$l" || echo "not loaded: $l"; done < "$keep/labels.txt"
+sleep 15
+n=$(psql -d postgres -Atc "select count(*) from pg_stat_activity where datname='gbrain'")
+[ "$n" = 0 ] || { echo "STOP: $n connections still open on gbrain"; exit 1; }
+
+# 2. Back up with writers stopped, and read the whole archive back.
+dump="$keep/gbrain-352-$(date +%Y%m%d-%H%M%S).dump"
+pg_dump -Fc -d gbrain -f "$dump"
+pg_restore -f /dev/null "$dump"
+echo "$dump" > "$keep/dump-path"
+
+# 3. Code, then 4. migrate.
 git switch javan/upgrade-v0.60.887
 bun install --frozen-lockfile
-
-# 4. Migrate. Never `apply-migrations --yes` here: it installs autopilot.
 gbrain init --migrate-only
+echo SWITCH-OK
+SWITCH
 ```
 
 5. Verify (next section).
-6. Restart: `while read -r l; do launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/"$l".plist; done < /tmp/gbrain-labels.txt`
+6. Restart:
+
+```bash
+bash <<'START'
+while read -r l; do launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/"$l".plist; done < ~/.gbrain/backups/pre-upgrade/labels.txt
+START
+```
+
 7. Smoke test on the production endpoint: one search, then `put_page` of a throwaway page, then delete it.
 
 ## Verify
@@ -67,19 +87,37 @@ SELECT to_regclass('conversation_publication_clock');                           
 
 `gbrain doctor` ends with `All checks OK (some warnings).` and exit code 0.
 
+If a fork value is missing, run `gbrain init --migrate-only` again: the fork steps run after the version is
+recorded, so an interrupted pass is not retried by an ordinary command.
+
 ## Rollback
 
 The old code must not run on the migrated database (new triggers and indexes), so roll back both. Writes made
-after step 2 are lost. Renaming the database needs the owner's approval; nothing is dropped.
+after step 2 are lost from the database; Markdown files already written into source repos stay there, and a
+later sync can import them again. Renaming the database needs the owner's approval; nothing is dropped.
 
 ```bash
-# services stopped, as in step 1
-psql -d postgres -c 'ALTER DATABASE gbrain RENAME TO gbrain_failed_upgrade'
+bash <<'ROLLBACK'
+set -euo pipefail
+cd ~/gbrain
+keep=~/.gbrain/backups/pre-upgrade
+dump=$(cat "$keep/dump-path")
+pg_restore -f /dev/null "$dump"
+
+# Stop again with the saved list: already stopped jobs are not in `launchctl list`.
+while read -r l; do launchctl bootout "gui/$(id -u)/$l" || echo "not loaded: $l"; done < "$keep/labels.txt"
+sleep 15
+psql -d postgres -v ON_ERROR_STOP=1 -c "ALTER DATABASE gbrain RENAME TO gbrain_failed_$(date +%Y%m%d_%H%M%S)"
 createdb -O gbrain gbrain
-pg_restore -d gbrain ~/.gbrain/backups/pre-upgrade/gbrain-352.dump
-git -C ~/gbrain switch javan/jav-396-rebase-v0.60.847 && bun install --frozen-lockfile
-# then step 6
+pg_restore --exit-on-error -d gbrain "$dump"
+[ "$(psql -d gbrain -Atc "select value from config where key='version'")" = 352 ]
+git switch javan/jav-396-rebase-v0.60.847
+bun install --frozen-lockfile
+echo ROLLBACK-OK
+ROLLBACK
 ```
+
+Then restart (step 6).
 
 ## After the switch: warnings and behavior changes
 
@@ -101,6 +139,9 @@ git -C ~/gbrain switch javan/jav-396-rebase-v0.60.847 && bun install --frozen-lo
 | Pages, chunks, facts content checksums; link, take, timeline counts | unchanged |
 | `gbrain doctor` | exit 0, all checks OK with warnings, 7.6 s |
 
+The rollback's database steps (rename, `createdb`, `pg_restore --exit-on-error`, version 352, old code's
+`doctor` green) were run on the copy. The three blocks pass `bash -n`.
+
 Not covered: running `serve`, the jobs worker or a write on the migrated copy (the copy still points at the real
-source repos); embedding and other work that needs API keys; the launchd stop/start commands and the rollback
-rename, which were not executed.
+source repos); embedding and other work that needs API keys; the launchd stop/start commands, the branch switch in
+`~/gbrain`, and the blocks as whole scripts.
